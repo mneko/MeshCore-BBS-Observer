@@ -3,8 +3,8 @@
 Publishes radio packet and device status data to all configured MQTT brokers,
 using topics compatible with the meshcore-packet-capture schema:
 
-  meshcore/{IATA}/{PUBLIC_KEY}/status   — device online / offline
-  meshcore/{IATA}/{PUBLIC_KEY}/packets  — per-packet RF metadata (SNR, RSSI, …)
+  meshcore/{IATA_CODE}/{PUBLIC_KEY}/status   — device online / offline
+  meshcore/{IATA_CODE}/{PUBLIC_KEY}/packets  — per-packet RF metadata (SNR, RSSI, …)
 
 Each broker runs its own background task that maintains a persistent connection
 and drains a per-broker asyncio.Queue. On reconnect the online-status is
@@ -31,7 +31,7 @@ _SENTINEL = object()  # signals the broker task to publish offline + exit
 
 _ROUTE_MAP = {
     "FLOOD": "F",
-    "TC_FLOOD": "F",       # meshcore_parser naming
+    "TC_FLOOD": "F",         # meshcore_parser naming
     "TRANSPORT_FLOOD": "F",  # packet_capture naming
     "DIRECT": "D",
     "TC_DIRECT": "T",
@@ -49,7 +49,7 @@ def _create_meshcore_jwt(
     audience: str,
     ttl_seconds: int = 86400,
 ) -> str:
-    """Sign a MeshCore observer JWT using the node's 64-byte Ed25519 private key."""
+    """Sign a MeshCore observer JWT using the node's Ed25519 private key."""
     now = int(time.time())
     header = {"alg": "EdDSA", "typ": "JWT"}
     payload = {
@@ -75,11 +75,13 @@ class MqttPublisher:
         device_name: str,
         public_key: str,
         device_info: dict | None = None,
+        private_key: str = "",
     ) -> None:
         self._cfg = cfg
         self._device_name = device_name
         self._public_key = public_key.upper() if public_key else "UNKNOWN"
         self._device_info = device_info or {}
+        self._private_key = private_key.strip()
         self._queues: list[asyncio.Queue] = []
         self._tasks: list[asyncio.Task] = []
 
@@ -93,7 +95,7 @@ class MqttPublisher:
         if self._tasks:
             _LOGGER.info(
                 f"MQTT publisher started: {len(self._tasks)} broker(s), "
-                f"IATA={self._cfg.iata}, origin_id={self._public_key}."
+                f"IATA={self._cfg.iata_code}, origin_id={self._public_key}."
             )
             _LOGGER.info(f"MQTT topics: {self._topic('status')} / {self._topic('packets')}")
 
@@ -123,7 +125,7 @@ class MqttPublisher:
             await q.put(("packets", serialized, False))
 
     def _topic(self, suffix: str) -> str:
-        return f"meshcore/{self._cfg.iata}/{self._public_key}/{suffix}"
+        return f"meshcore/{self._cfg.iata_code}/{self._public_key}/{suffix}"
 
     def _status_payload(self, status: str) -> dict:
         return {
@@ -159,7 +161,7 @@ class MqttPublisher:
             "payload_len": payload_len,
             "SNR": str(rx.get("snr", "Unknown")),
             "RSSI": str(rx.get("rssi", "Unknown")),
-            "score": 0
+            "score": 0,
         }
 
         if raw_hex:
@@ -182,18 +184,20 @@ class MqttPublisher:
         return data
 
     def _build_client_kwargs(self, broker: MqttBrokerConfig) -> dict:
-        transport = getattr(broker, "transport", "tcp") or "tcp"
         client_kwargs: dict = {
             "hostname": broker.host,
             "port": broker.port,
             "keepalive": broker.keepalive,
-            "transport": transport,
+            "transport": broker.transport or "tcp",
         }
-        if getattr(broker, "use_auth_token", False):
-            priv_key_hex = getattr(broker, "private_key", "")
+        if broker.use_jwt_auth:
+            priv_key_hex = (broker.private_key or self._private_key).strip()
             if not priv_key_hex:
-                raise ValueError(f"MQTT {broker.host}: use_auth_token requires private_key")
-            audience = getattr(broker, "token_audience", "") or broker.host
+                raise ValueError(
+                    f"MQTT {broker.host}: use_jwt_auth requires private_key "
+                    "(either exported from device or set in config.yaml)"
+                )
+            audience = broker.audience or broker.host
             client_kwargs["username"] = f"v1_{self._public_key}"
             client_kwargs["password"] = _create_meshcore_jwt(
                 self._public_key, priv_key_hex, audience
@@ -203,9 +207,9 @@ class MqttPublisher:
                 client_kwargs["username"] = broker.username
             if broker.password:
                 client_kwargs["password"] = broker.password
-        if broker.tls:
+        if broker.tls.enabled:
             ctx = ssl.create_default_context()
-            if not broker.tls_verify:
+            if not broker.tls.verify:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
             client_kwargs["tls_context"] = ctx
