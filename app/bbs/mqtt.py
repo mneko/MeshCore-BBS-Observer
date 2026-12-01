@@ -12,13 +12,16 @@ re-published automatically. Shutdown sends the offline-status before closing.
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import ssl
+import time
 from datetime import UTC, datetime
 
 import aiomqtt
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from bbs.config import MqttBrokerConfig, MqttConfig
 
@@ -34,6 +37,35 @@ _ROUTE_MAP = {
     "TC_DIRECT": "T",
     "TRANSPORT_DIRECT": "T",
 }
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _create_meshcore_jwt(
+    public_key_hex: str,
+    private_key_hex: str,
+    audience: str,
+    ttl_seconds: int = 86400,
+) -> str:
+    """Sign a MeshCore observer JWT using the node's 64-byte Ed25519 private key."""
+    now = int(time.time())
+    header = {"alg": "EdDSA", "typ": "JWT"}
+    payload = {
+        "publicKey": public_key_hex.upper(),
+        "iat": now,
+        "exp": now + ttl_seconds,
+        "aud": audience,
+    }
+    signing_input = (
+        f"{_b64url(json.dumps(header, separators=(',', ':')).encode())}."
+        f"{_b64url(json.dumps(payload, separators=(',', ':')).encode())}"
+    )
+    seed = bytes.fromhex(private_key_hex.strip())[:32]
+    priv_key = Ed25519PrivateKey.from_private_bytes(seed)
+    signature = priv_key.sign(signing_input.encode("ascii"))
+    return f"{signing_input}.{_b64url(signature)}"
 
 
 class MqttPublisher:
@@ -149,24 +181,42 @@ class MqttPublisher:
 
         return data
 
-    async def _broker_task(self, broker: MqttBrokerConfig, queue: asyncio.Queue) -> None:
-        label = f"{broker.host}:{broker.port}"
-
-        # Build connection kwargs once — they never change between reconnects.
-        client_kwargs: dict = {"hostname": broker.host, "port": broker.port, "keepalive": broker.keepalive}
-        if broker.username:
-            client_kwargs["username"] = broker.username
-        if broker.password:
-            client_kwargs["password"] = broker.password
+    def _build_client_kwargs(self, broker: MqttBrokerConfig) -> dict:
+        transport = getattr(broker, "transport", "tcp") or "tcp"
+        client_kwargs: dict = {
+            "hostname": broker.host,
+            "port": broker.port,
+            "keepalive": broker.keepalive,
+            "transport": transport,
+        }
+        if getattr(broker, "use_auth_token", False):
+            priv_key_hex = getattr(broker, "private_key", "")
+            if not priv_key_hex:
+                raise ValueError(f"MQTT {broker.host}: use_auth_token requires private_key")
+            audience = getattr(broker, "token_audience", "") or broker.host
+            client_kwargs["username"] = f"v1_{self._public_key}"
+            client_kwargs["password"] = _create_meshcore_jwt(
+                self._public_key, priv_key_hex, audience
+            )
+        else:
+            if broker.username:
+                client_kwargs["username"] = broker.username
+            if broker.password:
+                client_kwargs["password"] = broker.password
         if broker.tls:
             ctx = ssl.create_default_context()
             if not broker.tls_verify:
                 ctx.check_hostname = False
                 ctx.verify_mode = ssl.CERT_NONE
             client_kwargs["tls_context"] = ctx
+        return client_kwargs
+
+    async def _broker_task(self, broker: MqttBrokerConfig, queue: asyncio.Queue) -> None:
+        label = f"{broker.host}:{broker.port}"
 
         while True:
             try:
+                client_kwargs = self._build_client_kwargs(broker)
                 async with aiomqtt.Client(**client_kwargs) as client:
                     _LOGGER.info(f"MQTT connected to {label}.")
                     status_topic = self._topic("status")
