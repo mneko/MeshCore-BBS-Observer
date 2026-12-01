@@ -173,6 +173,10 @@ class MqttBrokerConfig:
     qos: int = 0
     retain: bool = False
     keepalive: int = 60
+    transport: str = "tcp"
+    use_auth_token: bool = False
+    token_audience: str = ""
+    private_key: str = ""
 
 
 @dataclass
@@ -437,6 +441,10 @@ def load_config(path: str | Path = DEFAULT_CONFIG_PATH) -> AppConfig:
                 qos=_valid_qos(b.get("qos", MqttBrokerConfig.qos), b.get("host", "?")),
                 retain=b.get("retain", MqttBrokerConfig.retain),
                 keepalive=int(b.get("keepalive", MqttBrokerConfig.keepalive)),
+                transport=str(b.get("transport", MqttBrokerConfig.transport) or "tcp"),
+                use_auth_token=bool(b.get("use_auth_token", MqttBrokerConfig.use_auth_token)),
+                token_audience=str(b.get("token_audience", MqttBrokerConfig.token_audience)),
+                private_key=str(b.get("private_key", MqttBrokerConfig.private_key)),
             )
             for b in mqtt_raw.get("brokers", [])
         ],
